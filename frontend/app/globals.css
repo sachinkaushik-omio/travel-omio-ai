@@ -265,3 +265,83 @@ body {
     animation: none;
   }
 }
+
+/* Range slider styling */
+input[type="range"].price-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: none;
+}
+
+/* Webkit (Chrome, Safari, Edge) thumb */
+input[type="range"].price-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #2dd4bf;
+  border: 3px solid #0f1419;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+  cursor: grab;
+  pointer-events: auto;
+  transition: all 0.2s ease;
+}
+
+input[type="range"].price-slider::-webkit-slider-thumb:hover {
+  background: #5eead4;
+  transform: scale(1.15);
+  box-shadow: 0 3px 6px rgba(45, 212, 191, 0.4);
+}
+
+input[type="range"].price-slider::-webkit-slider-thumb:active {
+  background: #14b8a6;
+  transform: scale(1.0);
+  cursor: grabbing;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+/* Firefox thumb */
+input[type="range"].price-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #2dd4bf;
+  border: 3px solid #0f1419;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+  cursor: grab;
+  pointer-events: auto;
+  transition: all 0.2s ease;
+}
+
+input[type="range"].price-slider::-moz-range-thumb:hover {
+  background: #5eead4;
+  transform: scale(1.15);
+  box-shadow: 0 3px 6px rgba(45, 212, 191, 0.4);
+}
+
+input[type="range"].price-slider::-moz-range-thumb:active {
+  background: #14b8a6;
+  transform: scale(1.0);
+  cursor: grabbing;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+/* Min thumb - slightly different styling for distinction */
+input[type="range"].price-slider.price-slider-min::-webkit-slider-thumb {
+  background: #2dd4bf;
+}
+
+input[type="range"].price-slider.price-slider-max::-webkit-slider-thumb {
+  background: #14b8a6;
+}
+
+input[type="range"].price-slider.price-slider-min::-moz-range-thumb {
+  background: #2dd4bf;
+}
+
+input[type="range"].price-slider.price-slider-max::-moz-range-thumb {
+  background: #14b8a6;
+}

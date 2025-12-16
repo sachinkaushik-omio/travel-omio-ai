@@ -167,6 +167,15 @@ export function ChatWindow() {
     };
   }, []);
 
+  // Typeahead: Close suggestions when input is empty
+  useEffect(() => {
+    if (!input.trim()) {
+      setShowSuggestions(false);
+      setSuggestions([]);
+      setSelectedSuggestionIndex(-1);
+    }
+  }, [input]);
+
   // Typeahead: Click outside to close suggestions
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -320,6 +329,13 @@ export function ChatWindow() {
     setMessages((prev) => [...prev, userMessage]);
     logClientEvent({ name: "chat_submit", data: { length: userMessage.content.length } });
     setInput("");
+
+    // Cancel any pending typeahead API calls
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
     setIsStreaming(true);
     setToolStatus(null);
 

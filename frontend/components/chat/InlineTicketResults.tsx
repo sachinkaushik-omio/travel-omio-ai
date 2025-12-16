@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { TicketOption, RouteInfo, TravelMode } from "@/lib/state";
 import { InlineTicketCard } from "./InlineTicketCard";
+import { TimeOfDayFilter } from "./TimeOfDayFilter";
 
 type Props = {
   tickets: TicketOption[];
@@ -10,7 +11,17 @@ type Props = {
   isLoading?: boolean;
 };
 
+// Constants
 const ITEMS_PER_PAGE = 5;
+const PRICE_SLIDER_STEPS = 100;
+const DEFAULT_FALLBACK_PRICE_MAX = 1000;
+const TIME_RANGES = {
+  night: { start: 0, end: 360, label: "Night (00-06)" },
+  morning: { start: 360, end: 720, label: "Morning (06-12)" },
+  afternoon: { start: 720, end: 1080, label: "Afternoon (12-18)" },
+  evening: { start: 1080, end: 1440, label: "Evening (18-24)" },
+} as const;
+const DURATION_OPTIONS_BASE = [120, 240, 360, 480, 600, 720]; // in minutes
 
 type SortOption = "recommended" | "cheapest" | "fastest" | "earliest" | "latest" | "fewest-changes";
 
@@ -147,16 +158,37 @@ function formatPassengers(routeInfo?: RouteInfo): string {
 // Parse time (departure or arrival) to minutes since midnight for sorting/filtering
 function parseTime(timeStr?: string): number | null {
   if (!timeStr) return null;
-  // Try ISO format first (e.g., "2024-01-15T14:30:00")
-  const isoMatch = timeStr.match(/T(\d{2}):(\d{2})/);
-  if (isoMatch) {
-    return parseInt(isoMatch[1], 10) * 60 + parseInt(isoMatch[2], 10);
+
+  try {
+    // Try ISO format first (e.g., "2024-01-15T14:30:00")
+    const isoMatch = timeStr.match(/T(\d{2}):(\d{2})/);
+    if (isoMatch) {
+      const hours = parseInt(isoMatch[1], 10);
+      const minutes = parseInt(isoMatch[2], 10);
+      if (hours >= 0 && hours < 24 && minutes >= 0 && minutes < 60) {
+        return hours * 60 + minutes;
+      }
+    }
+
+    // Try HH:MM format
+    const timeMatch = timeStr.match(/^(\d{1,2}):(\d{2})/);
+    if (timeMatch) {
+      const hours = parseInt(timeMatch[1], 10);
+      const minutes = parseInt(timeMatch[2], 10);
+      if (hours >= 0 && hours < 24 && minutes >= 0 && minutes < 60) {
+        return hours * 60 + minutes;
+      }
+    }
+
+    // If no match, try as Date object
+    const date = new Date(timeStr);
+    if (!isNaN(date.getTime())) {
+      return date.getHours() * 60 + date.getMinutes();
+    }
+  } catch (error) {
+    console.warn(`Failed to parse time: "${timeStr}"`, error);
   }
-  // Try HH:MM format
-  const timeMatch = timeStr.match(/^(\d{1,2}):(\d{2})/);
-  if (timeMatch) {
-    return parseInt(timeMatch[1], 10) * 60 + parseInt(timeMatch[2], 10);
-  }
+
   return null;
 }
 
@@ -166,22 +198,28 @@ function parseDepartureTime(timeStr?: string): number | null {
 }
 
 function getTimeOfDay(minutes: number): TimeOfDay | null {
-  if (minutes >= 0 && minutes < 360) return "night"; // 00:00-06:00
-  if (minutes >= 360 && minutes < 720) return "morning"; // 06:00-12:00
-  if (minutes >= 720 && minutes < 1080) return "afternoon"; // 12:00-18:00
-  if (minutes >= 1080 && minutes < 1440) return "evening"; // 18:00-24:00
+  if (minutes >= TIME_RANGES.night.start && minutes < TIME_RANGES.night.end) return "night";
+  if (minutes >= TIME_RANGES.morning.start && minutes < TIME_RANGES.morning.end) return "morning";
+  if (minutes >= TIME_RANGES.afternoon.start && minutes < TIME_RANGES.afternoon.end) return "afternoon";
+  if (minutes >= TIME_RANGES.evening.start && minutes < TIME_RANGES.evening.end) return "evening";
   return null;
 }
 
-// Extract unique carriers from tickets
+// Extract unique carriers from tickets, sorted by ticket count (descending)
 function getUniqueCarriers(tickets: TicketOption[]): string[] {
-  const carriers = new Set<string>();
+  const carrierCounts = new Map<string, number>();
   tickets.forEach((ticket) => {
     if (ticket.carrier) {
-      carriers.add(ticket.carrier);
+      carrierCounts.set(ticket.carrier, (carrierCounts.get(ticket.carrier) || 0) + 1);
     }
   });
-  return Array.from(carriers).sort();
+  // Sort by count descending, then alphabetically
+  return Array.from(carrierCounts.entries())
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1]; // Count descending
+      return a[0].localeCompare(b[0]); // Alphabetical ascending
+    })
+    .map(([carrier]) => carrier);
 }
 
 type ModeStats = {
@@ -324,15 +362,59 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
     return groupedTickets[activeMode];
   }, [activeMode, tickets, groupedTickets]);
 
+  // Calculate dynamic filter options from mode-filtered tickets
+  const availableChanges = useMemo(() => {
+    const changes = new Set<number>();
+    modeFilteredTickets.forEach((t) => changes.add(t.stops ?? 0));
+    return Array.from(changes).sort((a, b) => a - b);
+  }, [modeFilteredTickets]);
+
+  const durationOptions = useMemo(() => {
+    const defaultOptions = DURATION_OPTIONS_BASE.slice(0, 3); // [120, 240, 360]
+    if (modeFilteredTickets.length === 0) return defaultOptions;
+
+    const durations = modeFilteredTickets
+      .map((t) => t.duration_minutes)
+      .filter((d): d is number => d !== undefined && d !== null);
+    if (durations.length === 0) return defaultOptions;
+
+    const maxDur = Math.max(...durations);
+    // Generate sensible duration options based on actual data
+    const options = DURATION_OPTIONS_BASE.filter(d => d <= maxDur + 60);
+    return options.length > 0 ? options : defaultOptions;
+  }, [modeFilteredTickets]);
+
   // Calculate price range and available carriers from mode-filtered tickets
-  const { priceRange, availableCarriers } = useMemo(() => {
+  const { priceRange, availableCarriers, currency } = useMemo(() => {
     if (modeFilteredTickets.length === 0) {
-      return { priceRange: { min: 0, max: 1000 }, availableCarriers: [] };
+      return {
+        priceRange: { min: 0, max: DEFAULT_FALLBACK_PRICE_MAX },
+        availableCarriers: [],
+        currency: "EUR" // Default fallback
+      };
     }
-    const prices = modeFilteredTickets.map((t) => t.price);
+    const prices = modeFilteredTickets.map((t) => t.price).filter(p => typeof p === 'number' && !isNaN(p));
+
+    // Guard against empty prices array
+    if (prices.length === 0) {
+      return {
+        priceRange: { min: 0, max: DEFAULT_FALLBACK_PRICE_MAX },
+        availableCarriers: getUniqueCarriers(modeFilteredTickets),
+        currency: modeFilteredTickets[0]?.currency ?? "EUR"
+      };
+    }
+
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
+
+    // Ensure min and max are different to avoid division by zero
     return {
-      priceRange: { min: Math.min(...prices), max: Math.max(...prices) },
+      priceRange: {
+        min,
+        max: max === min ? min + 1 : max // Add 1 if they're equal
+      },
       availableCarriers: getUniqueCarriers(modeFilteredTickets),
+      currency: modeFilteredTickets[0]?.currency ?? "EUR"
     };
   }, [modeFilteredTickets]);
 
@@ -343,9 +425,9 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
       if (filters.priceMin !== null && ticket.price < filters.priceMin) return false;
       if (filters.priceMax !== null && ticket.price > filters.priceMax) return false;
 
-      // Duration filter
-      if (filters.maxDuration !== null) {
-        if (!ticket.duration_minutes || ticket.duration_minutes > filters.maxDuration) return false;
+      // Duration filter - only apply if ticket has duration data
+      if (filters.maxDuration !== null && ticket.duration_minutes) {
+        if (ticket.duration_minutes > filters.maxDuration) return false;
       }
 
       // Changes/stops filter
@@ -354,20 +436,24 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
         if (stops > filters.maxChanges) return false;
       }
 
-      // Departure time of day filter
-      if (filters.departureTimesOfDay.length > 0) {
+      // Departure time of day filter - only apply if time can be parsed
+      if (filters.departureTimesOfDay.length > 0 && ticket.departure_time) {
         const depTime = parseTime(ticket.departure_time);
-        if (depTime === null) return false;
-        const timeOfDay = getTimeOfDay(depTime);
-        if (!timeOfDay || !filters.departureTimesOfDay.includes(timeOfDay)) return false;
+        if (depTime !== null) {
+          const timeOfDay = getTimeOfDay(depTime);
+          if (!timeOfDay || !filters.departureTimesOfDay.includes(timeOfDay)) return false;
+        }
+        // If time can't be parsed, include the ticket (don't exclude due to bad data)
       }
 
-      // Arrival time of day filter
-      if (filters.arrivalTimesOfDay.length > 0) {
+      // Arrival time of day filter - only apply if time can be parsed
+      if (filters.arrivalTimesOfDay.length > 0 && ticket.arrival_time) {
         const arrTime = parseTime(ticket.arrival_time);
-        if (arrTime === null) return false;
-        const timeOfDay = getTimeOfDay(arrTime);
-        if (!timeOfDay || !filters.arrivalTimesOfDay.includes(timeOfDay)) return false;
+        if (arrTime !== null) {
+          const timeOfDay = getTimeOfDay(arrTime);
+          if (!timeOfDay || !filters.arrivalTimesOfDay.includes(timeOfDay)) return false;
+        }
+        // If time can't be parsed, include the ticket (don't exclude due to bad data)
       }
 
       // Carrier filter
@@ -449,25 +535,8 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
     setCurrentPage(1);
   }, [activeMode, sortOption, filters]);
 
-  // Reset page when mode changes
-  const handleModeChange = (mode: TravelMode | "all") => {
-    setActiveMode(mode);
-  };
-
-  // Count active filters
-  const activeFilterCount = useMemo(() => {
-    let count = 0;
-    if (filters.priceMin !== null || filters.priceMax !== null) count++;
-    if (filters.maxDuration !== null) count++;
-    if (filters.maxChanges !== null) count++;
-    if (filters.departureTimesOfDay.length > 0) count++;
-    if (filters.arrivalTimesOfDay.length > 0) count++;
-    if (filters.carriers.length > 0) count++;
-    return count;
-  }, [filters]);
-
   // Clear all filters
-  const clearFilters = () => {
+  const clearFilters = useCallback(() => {
     setFilters({
       priceMin: null,
       priceMax: null,
@@ -477,7 +546,49 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
       arrivalTimesOfDay: [],
       carriers: [],
     });
-  };
+  }, []);
+
+  // Clear individual filter by name
+  const clearFilter = useCallback((filterName: keyof FilterState) => {
+    setFilters((prevFilters) => {
+      switch (filterName) {
+        case "priceMin":
+        case "priceMax":
+          return { ...prevFilters, [filterName]: null };
+        case "maxDuration":
+        case "maxChanges":
+          return { ...prevFilters, [filterName]: null };
+        case "departureTimesOfDay":
+        case "arrivalTimesOfDay":
+        case "carriers":
+          return { ...prevFilters, [filterName]: [] };
+        default:
+          return prevFilters;
+      }
+    });
+  }, []);
+
+  // Reset filters and page when mode changes
+  const handleModeChange = useCallback((mode: TravelMode | "all") => {
+    setActiveMode(mode);
+    // Clear all filters to avoid confusion with stale filter values
+    // that may not apply to the new mode (e.g., carriers, price ranges)
+    clearFilters();
+  }, [clearFilters]);
+
+  // Count active filters - only count filters that are actually restricting results
+  const activeFilterCount = useMemo(() => {
+    let count = 0;
+    // Only count price filters if they differ from the actual range
+    if (filters.priceMin !== null && filters.priceMin > priceRange.min) count++;
+    if (filters.priceMax !== null && filters.priceMax < priceRange.max) count++;
+    if (filters.maxDuration !== null) count++;
+    if (filters.maxChanges !== null) count++;
+    if (filters.departureTimesOfDay.length > 0) count++;
+    if (filters.arrivalTimesOfDay.length > 0) count++;
+    if (filters.carriers.length > 0) count++;
+    return count;
+  }, [filters, priceRange]);
 
   const modes: TravelMode[] = ["train", "bus", "flight"];
   const modeLabels: Record<TravelMode, string> = {
@@ -563,50 +674,192 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
       </div>
 
       {/* Sort and Filter Toolbar */}
-      <div className="flex items-center gap-3 px-4 py-3 bg-surface-dark/30 border-b border-surface-lighter/50">
-        {/* Custom Sort Dropdown */}
-        <SortDropdown sortOption={sortOption} setSortOption={setSortOption} />
+      <div className="px-4 py-3 bg-surface-dark/30 border-b border-surface-lighter/50">
+        <div className="flex items-center gap-3">
+          {/* Custom Sort Dropdown */}
+          <SortDropdown sortOption={sortOption} setSortOption={setSortOption} />
 
-        {/* Filters Button */}
-        <button
-          onClick={() => setShowFilters(!showFilters)}
-          className="flex items-center gap-2.5 px-4 py-2 rounded-lg bg-surface-lighter hover:bg-surface-lighter/80 border border-surface-lighter hover:border-travel-500/40 text-slate-200 text-sm font-medium transition-colors flex-shrink-0"
-        >
-          <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-          </svg>
-          Filters
-          {activeFilterCount > 0 && (
-            <span className="ml-0.5 px-2 py-0.5 rounded-full bg-travel-500 text-white text-xs font-semibold">
-              {activeFilterCount}
-            </span>
-          )}
-        </button>
+          {/* Filters Button */}
+          <button
+            onClick={() => setShowFilters(!showFilters)}
+            className="flex items-center gap-2.5 px-4 py-2 rounded-lg bg-surface-lighter hover:bg-surface-lighter/80 border border-surface-lighter hover:border-travel-500/40 text-slate-200 text-sm font-medium transition-colors flex-shrink-0"
+          >
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
+            </svg>
+            Filters
+            {activeFilterCount > 0 && (
+              <span className="ml-0.5 px-2 py-0.5 rounded-full bg-travel-500 text-white text-xs font-semibold">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
 
-        {/* Results count */}
-        <span className="ml-auto text-sm text-slate-500 whitespace-nowrap">
-          {sortedTickets.length} result{sortedTickets.length !== 1 ? "s" : ""}
-        </span>
+          {/* Results count */}
+          <span className="ml-auto text-sm text-slate-500 whitespace-nowrap">
+            {sortedTickets.length} result{sortedTickets.length !== 1 ? "s" : ""}
+          </span>
+        </div>
+
+        {/* Active Filter Summary Chips - shown when panel closed */}
+        {!showFilters && activeFilterCount > 0 && (
+          <div className="flex flex-wrap gap-2 mt-3 pt-3 border-t border-surface-lighter/30">
+            {/* Price Range Chip */}
+            {((filters.priceMin !== null && filters.priceMin > priceRange.min) ||
+              (filters.priceMax !== null && filters.priceMax < priceRange.max)) && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>
+                  {formatPrice(filters.priceMin ?? priceRange.min, currency)}–{formatPrice(filters.priceMax ?? priceRange.max, currency)}
+                </span>
+                <button
+                  onClick={() => setFilters({ ...filters, priceMin: null, priceMax: null })}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove price filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Max Duration Chip */}
+            {filters.maxDuration !== null && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>≤{filters.maxDuration / 60}h</span>
+                <button
+                  onClick={() => clearFilter("maxDuration")}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove duration filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Max Changes Chip */}
+            {filters.maxChanges !== null && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>{filters.maxChanges === 0 ? "Direct" : filters.maxChanges === 1 ? "≤1 change" : `≤${filters.maxChanges} changes`}</span>
+                <button
+                  onClick={() => clearFilter("maxChanges")}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove changes filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Departure Times Chip */}
+            {filters.departureTimesOfDay.length > 0 && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>Depart: {filters.departureTimesOfDay.join(", ")}</span>
+                <button
+                  onClick={() => clearFilter("departureTimesOfDay")}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove departure time filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Arrival Times Chip */}
+            {filters.arrivalTimesOfDay.length > 0 && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>Arrive: {filters.arrivalTimesOfDay.join(", ")}</span>
+                <button
+                  onClick={() => clearFilter("arrivalTimesOfDay")}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove arrival time filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Carriers Chip */}
+            {filters.carriers.length > 0 && (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-travel-500/20 border border-travel-500/30 text-travel-400 text-xs font-medium">
+                <span>{filters.carriers.length === 1 ? filters.carriers[0] : `${filters.carriers.length} carriers`}</span>
+                <button
+                  onClick={() => clearFilter("carriers")}
+                  className="hover:text-travel-300 transition-colors"
+                  aria-label="Remove carrier filter"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Clear All Link */}
+            <button
+              onClick={clearFilters}
+              className="px-2.5 py-1 text-xs text-slate-400 hover:text-slate-300 font-medium transition-colors"
+              aria-label="Clear all filters"
+            >
+              Clear all
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Filter Panel */}
       {showFilters && (
-        <div className="px-4 py-4 bg-surface-dark/50 border-b border-surface-lighter/50 space-y-4">
+        <div
+          className={`relative px-4 py-4 bg-surface-dark/50 border-b border-surface-lighter/50 space-y-4 transition-opacity ${
+            isLoading ? "opacity-50 pointer-events-none" : ""
+          }`}
+        >
+          {isLoading && (
+            <div className="absolute inset-0 flex items-center justify-center bg-surface-dark/30 backdrop-blur-sm z-10">
+              <div className="flex items-center gap-2 px-4 py-2 bg-surface-light rounded-lg border border-surface-lighter">
+                <div className="w-4 h-4 rounded-full border-2 border-travel-500 border-t-transparent animate-spin" />
+                <span className="text-sm text-slate-300">Updating results...</span>
+              </div>
+            </div>
+          )}
           {/* Changes/Stops */}
           <div>
-            <label className="text-xs text-slate-400 font-medium block mb-2">Changes</label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs text-slate-400 font-medium">Changes</label>
+              {filters.maxChanges !== null && (
+                <button
+                  onClick={() => clearFilter("maxChanges")}
+                  className="text-xs text-travel-400 hover:text-travel-300 transition-colors"
+                  aria-label="Clear changes filter"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <div className="flex gap-2">
-              {[0, 1, null].map((maxChanges) => (
+              {[...availableChanges, null].map((maxChanges) => (
                 <button
                   key={maxChanges ?? "any"}
-                  onClick={() => setFilters({ ...filters, maxChanges })}
+                  onClick={() => {
+                    // Toggle: if clicking active filter, clear it
+                    if (filters.maxChanges === maxChanges && maxChanges !== null) {
+                      clearFilter("maxChanges");
+                    } else {
+                      setFilters({ ...filters, maxChanges });
+                    }
+                  }}
                   className={`flex-1 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
                     filters.maxChanges === maxChanges
-                      ? "bg-travel-500 text-white"
+                      ? "bg-travel-500 text-white hover:bg-travel-600"
                       : "bg-surface-lighter text-slate-400 hover:bg-surface-lighter/80"
                   }`}
+                  aria-label={`Filter by ${maxChanges === null ? "any" : maxChanges === 0 ? "direct" : maxChanges} changes`}
+                  aria-pressed={filters.maxChanges === maxChanges}
                 >
-                  {maxChanges === 0 ? "Direct" : maxChanges === 1 ? "Up to 1" : "Any"}
+                  {maxChanges === null
+                    ? "Any"
+                    : maxChanges === 0
+                    ? "Direct"
+                    : maxChanges === 1
+                    ? "≤1 change"
+                    : `≤${maxChanges} changes`
+                  }
                 </button>
               ))}
             </div>
@@ -614,17 +867,37 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
 
           {/* Max Duration */}
           <div>
-            <label className="text-xs text-slate-400 font-medium block mb-2">Max Duration</label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs text-slate-400 font-medium">Max Duration</label>
+              {filters.maxDuration !== null && (
+                <button
+                  onClick={() => clearFilter("maxDuration")}
+                  className="text-xs text-travel-400 hover:text-travel-300 transition-colors"
+                  aria-label="Clear duration filter"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <div className="flex gap-2">
-              {[120, 240, 360, null].map((duration) => (
+              {[...durationOptions, null].map((duration) => (
                 <button
                   key={duration ?? "any"}
-                  onClick={() => setFilters({ ...filters, maxDuration: duration })}
+                  onClick={() => {
+                    // Toggle: if clicking active filter, clear it
+                    if (filters.maxDuration === duration && duration !== null) {
+                      clearFilter("maxDuration");
+                    } else {
+                      setFilters({ ...filters, maxDuration: duration });
+                    }
+                  }}
                   className={`flex-1 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
                     filters.maxDuration === duration
-                      ? "bg-travel-500 text-white"
+                      ? "bg-travel-500 text-white hover:bg-travel-600"
                       : "bg-surface-lighter text-slate-400 hover:bg-surface-lighter/80"
                   }`}
+                  aria-label={`Filter by ${duration ? `up to ${duration / 60} hours` : "any duration"}`}
+                  aria-pressed={filters.maxDuration === duration}
                 >
                   {duration ? `≤${duration / 60}h` : "Any"}
                 </button>
@@ -633,112 +906,122 @@ export function InlineTicketResults({ tickets, routeInfo, isLoading }: Props) {
           </div>
 
           {/* Departure Time */}
-          <div>
-            <label className="text-xs text-slate-400 font-medium block mb-2">Departure Time</label>
-            <div className="flex gap-2 flex-wrap">
-              {(["night", "morning", "afternoon", "evening"] as TimeOfDay[]).map((time) => (
-                <button
-                  key={time}
-                  onClick={() => {
-                    const newTimes = filters.departureTimesOfDay.includes(time)
-                      ? filters.departureTimesOfDay.filter((t) => t !== time)
-                      : [...filters.departureTimesOfDay, time];
-                    setFilters({ ...filters, departureTimesOfDay: newTimes });
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors capitalize ${
-                    filters.departureTimesOfDay.includes(time)
-                      ? "bg-travel-500 text-white"
-                      : "bg-surface-lighter text-slate-400 hover:bg-surface-lighter/80"
-                  }`}
-                >
-                  {time === "night" && "🌙 Night (00-06)"}
-                  {time === "morning" && "🌅 Morning (06-12)"}
-                  {time === "afternoon" && "☀️ Afternoon (12-18)"}
-                  {time === "evening" && "🌆 Evening (18-24)"}
-                </button>
-              ))}
-            </div>
-          </div>
+          <TimeOfDayFilter
+            label="Departure Time"
+            value={filters.departureTimesOfDay}
+            onChange={(newTimes) => setFilters({ ...filters, departureTimesOfDay: newTimes })}
+          />
 
           {/* Arrival Time */}
-          <div>
-            <label className="text-xs text-slate-400 font-medium block mb-2">Arrival Time</label>
-            <div className="flex gap-2 flex-wrap">
-              {(["night", "morning", "afternoon", "evening"] as TimeOfDay[]).map((time) => (
-                <button
-                  key={time}
-                  onClick={() => {
-                    const newTimes = filters.arrivalTimesOfDay.includes(time)
-                      ? filters.arrivalTimesOfDay.filter((t) => t !== time)
-                      : [...filters.arrivalTimesOfDay, time];
-                    setFilters({ ...filters, arrivalTimesOfDay: newTimes });
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors capitalize ${
-                    filters.arrivalTimesOfDay.includes(time)
-                      ? "bg-travel-500 text-white"
-                      : "bg-surface-lighter text-slate-400 hover:bg-surface-lighter/80"
-                  }`}
-                >
-                  {time === "night" && "🌙 Night (00-06)"}
-                  {time === "morning" && "🌅 Morning (06-12)"}
-                  {time === "afternoon" && "☀️ Afternoon (12-18)"}
-                  {time === "evening" && "🌆 Evening (18-24)"}
-                </button>
-              ))}
-            </div>
-          </div>
+          <TimeOfDayFilter
+            label="Arrival Time"
+            value={filters.arrivalTimesOfDay}
+            onChange={(newTimes) => setFilters({ ...filters, arrivalTimesOfDay: newTimes })}
+          />
 
           {/* Price Range Slider */}
           <div>
-            <label className="text-xs text-slate-400 font-medium block mb-2">
-              Price Range: {formatPrice(filters.priceMin ?? priceRange.min, modeFilteredTickets[0]?.currency ?? "EUR")} – {formatPrice(filters.priceMax ?? priceRange.max, modeFilteredTickets[0]?.currency ?? "EUR")}
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs text-slate-400 font-medium">
+                Price Range: {formatPrice(filters.priceMin ?? priceRange.min, currency)} – {formatPrice(filters.priceMax ?? priceRange.max, currency)}
+              </label>
+              {((filters.priceMin !== null && filters.priceMin > priceRange.min) ||
+                (filters.priceMax !== null && filters.priceMax < priceRange.max)) && (
+                <button
+                  onClick={() => {
+                    setFilters({ ...filters, priceMin: null, priceMax: null });
+                  }}
+                  className="text-xs text-travel-400 hover:text-travel-300 transition-colors"
+                  aria-label="Clear price filter"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <div className="relative pt-2 pb-1">
               <div className="relative h-2 bg-surface-lighter rounded-full">
-                {/* Track fill between min and max */}
-                <div
-                  className="absolute h-2 bg-travel-500 rounded-full"
-                  style={{
-                    left: `${((filters.priceMin ?? priceRange.min) - priceRange.min) / (priceRange.max - priceRange.min) * 100}%`,
-                    right: `${100 - ((filters.priceMax ?? priceRange.max) - priceRange.min) / (priceRange.max - priceRange.min) * 100}%`
-                  }}
-                />
+                {/* Track fill between min and max - only render if valid range */}
+                {priceRange.max > priceRange.min && (
+                  <div
+                    className="absolute h-2 bg-travel-500 rounded-full pointer-events-none"
+                    style={{
+                      left: `${((filters.priceMin ?? priceRange.min) - priceRange.min) / (priceRange.max - priceRange.min) * 100}%`,
+                      right: `${100 - ((filters.priceMax ?? priceRange.max) - priceRange.min) / (priceRange.max - priceRange.min) * 100}%`
+                    }}
+                  />
+                )}
               </div>
-              {/* Min handle */}
+              {/* Min handle - lighter teal, higher z-index when on left side */}
               <input
                 type="range"
                 min={priceRange.min}
                 max={priceRange.max}
-                step={Math.max(1, Math.round((priceRange.max - priceRange.min) / 100))}
+                step={Math.max(1, Math.round((priceRange.max - priceRange.min) / PRICE_SLIDER_STEPS))}
                 value={filters.priceMin ?? priceRange.min}
                 onChange={(e) => {
                   const newMin = parseFloat(e.target.value);
                   const currentMax = filters.priceMax ?? priceRange.max;
-                  setFilters({ 
-                    ...filters, 
-                    priceMin: newMin <= currentMax ? newMin : currentMax,
-                    priceMax: newMin <= currentMax ? currentMax : newMin
+                  // Clamp min to not exceed max
+                  setFilters({
+                    ...filters,
+                    priceMin: Math.min(newMin, currentMax)
                   });
                 }}
-                className="slider-triangle absolute top-0 left-0 w-full h-2 appearance-none bg-transparent pointer-events-none [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-webkit-slider-thumb]:border-l-[6px] [&::-webkit-slider-thumb]:border-r-[6px] [&::-webkit-slider-thumb]:border-t-[10px] [&::-webkit-slider-thumb]:border-l-transparent [&::-webkit-slider-thumb]:border-r-transparent [&::-webkit-slider-thumb]:border-t-travel-400 [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:-mt-1 [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0 [&::-moz-range-thumb]:border-l-[6px] [&::-moz-range-thumb]:border-r-[6px] [&::-moz-range-thumb]:border-t-[10px] [&::-moz-range-thumb]:border-l-transparent [&::-moz-range-thumb]:border-r-transparent [&::-moz-range-thumb]:border-t-travel-400 [&::-moz-range-thumb]:cursor-pointer [&::-moz-range-thumb]:border-0"
+                onFocus={() => {
+                  // Bring to front when focused
+                  const input = document.querySelector('.price-slider-min') as HTMLElement;
+                  if (input) input.style.zIndex = '6';
+                }}
+                onBlur={() => {
+                  // Reset z-index when unfocused
+                  const input = document.querySelector('.price-slider-min') as HTMLElement;
+                  if (input) input.style.zIndex = '';
+                }}
+                aria-label="Minimum price"
+                aria-valuemin={priceRange.min}
+                aria-valuemax={priceRange.max}
+                aria-valuenow={filters.priceMin ?? priceRange.min}
+                aria-valuetext={formatPrice(filters.priceMin ?? priceRange.min, currency)}
+                className="price-slider price-slider-min absolute top-0 left-0 w-full h-2"
+                style={{
+                  zIndex: (filters.priceMin ?? priceRange.min) <= (priceRange.min + priceRange.max) / 2 ? 5 : 4
+                }}
               />
-              {/* Max handle */}
+              {/* Max handle - darker teal, higher z-index when on right side */}
               <input
                 type="range"
                 min={priceRange.min}
                 max={priceRange.max}
-                step={Math.max(1, Math.round((priceRange.max - priceRange.min) / 100))}
+                step={Math.max(1, Math.round((priceRange.max - priceRange.min) / PRICE_SLIDER_STEPS))}
                 value={filters.priceMax ?? priceRange.max}
                 onChange={(e) => {
                   const newMax = parseFloat(e.target.value);
                   const currentMin = filters.priceMin ?? priceRange.min;
-                  setFilters({ 
-                    ...filters, 
-                    priceMin: currentMin <= newMax ? currentMin : newMax,
-                    priceMax: currentMin <= newMax ? newMax : currentMin
+                  // Clamp max to not go below min
+                  setFilters({
+                    ...filters,
+                    priceMax: Math.max(newMax, currentMin)
                   });
                 }}
-                className="slider-triangle absolute top-0 left-0 w-full h-2 appearance-none bg-transparent pointer-events-none [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-webkit-slider-thumb]:border-l-[6px] [&::-webkit-slider-thumb]:border-r-[6px] [&::-webkit-slider-thumb]:border-t-[10px] [&::-webkit-slider-thumb]:border-l-transparent [&::-webkit-slider-thumb]:border-r-transparent [&::-webkit-slider-thumb]:border-t-travel-400 [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:-mt-1 [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0 [&::-moz-range-thumb]:border-l-[6px] [&::-moz-range-thumb]:border-r-[6px] [&::-moz-range-thumb]:border-t-[10px] [&::-moz-range-thumb]:border-l-transparent [&::-moz-range-thumb]:border-r-transparent [&::-moz-range-thumb]:border-t-travel-400 [&::-moz-range-thumb]:cursor-pointer [&::-moz-range-thumb]:border-0"
+                onFocus={() => {
+                  // Bring to front when focused
+                  const input = document.querySelector('.price-slider-max') as HTMLElement;
+                  if (input) input.style.zIndex = '6';
+                }}
+                onBlur={() => {
+                  // Reset z-index when unfocused
+                  const input = document.querySelector('.price-slider-max') as HTMLElement;
+                  if (input) input.style.zIndex = '';
+                }}
+                aria-label="Maximum price"
+                aria-valuemin={priceRange.min}
+                aria-valuemax={priceRange.max}
+                aria-valuenow={filters.priceMax ?? priceRange.max}
+                aria-valuetext={formatPrice(filters.priceMax ?? priceRange.max, currency)}
+                className="price-slider price-slider-max absolute top-0 left-0 w-full h-2"
+                style={{
+                  zIndex: (filters.priceMax ?? priceRange.max) >= (priceRange.min + priceRange.max) / 2 ? 5 : 4
+                }}
               />
             </div>
           </div>
